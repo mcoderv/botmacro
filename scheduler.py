@@ -1,6 +1,10 @@
 # ==============================================================================
-# mercabot_qwen | SCHEDULER v2.0
+# mercabot_qwen | SCHEDULER v2.1
 # ------------------------------------------------------------------------------
+# v2.1: FIX reporte matutino — la lógica de envío se evalúa en CADA iteración
+#       del loop, no solo cuando el bot está fuera de ventana. Se usa
+#       comparación de fecha (no banderas booleanas) para evitar envíos
+#       duplicados y el problema del reseteo a medianoche.
 # v2.0: Doble envío diario (8:30 AM y 5 PM) + métricas de salud + desgloses v2
 # v1.4.2: Mensaje Telegram mejorado con métricas de rentabilidad y desglose LONG/SHORT
 # v1.4.1: Fix Windows UnicodeDecodeError en subprocess (encoding="utf-8")
@@ -23,7 +27,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -156,8 +160,9 @@ def _iniciar_health_server() -> Optional[ThreadingHTTPServer]:
 # 5. SEÑALES (Ctrl+C limpio)
 # ──────────────────────────────────────────────────────────────────────────────
 _shutdown = threading.Event()
-_resumen_enviado_manana = False  # Control de envío único diario 8:30 AM
-_resumen_enviado_tarde = False   # Control de envío único diario 5 PM
+# Control de envío diario por FECHA (más robusto que banderas booleanas)
+_ultima_fecha_envio_manana: Optional[date] = None
+_ultima_fecha_envio_tarde: Optional[date] = None
 
 def _handle_signal(signum, _frame):
     logger.info(f"Señal {signum} recibida. Terminando limpiamente...")
@@ -167,7 +172,7 @@ signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 6. NOTIFICACIÓN TELEGRAM (v2.0: MÉTRICAS COMPLETAS + DOBLE ENVÍO)
+# 6. NOTIFICACIÓN TELEGRAM (v2.0: MÉTRICAS COMPLETAS)
 # ──────────────────────────────────────────────────────────────────────────────
 def enviar_resumen_diario_telegram(periodo: str = "tarde") -> None:
     """
@@ -175,8 +180,6 @@ def enviar_resumen_diario_telegram(periodo: str = "tarde") -> None:
     v2.0: Incluye validación v2, clase de activo, legacy vs v2, salud del sistema.
     periodo: "manana" o "tarde" para diferenciar el mensaje.
     """
-    global _resumen_enviado_manana, _resumen_enviado_tarde
-    
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     
@@ -601,15 +604,38 @@ def enviar_resumen_diario_telegram(periodo: str = "tarde") -> None:
             result = json.loads(response.read().decode("utf-8"))
             if result.get("ok"):
                 logger.info(f"✅ Resumen {periodo_texto} enviado a Telegram exitosamente.")
-                if periodo == "manana":
-                    _resumen_enviado_manana = True
-                else:
-                    _resumen_enviado_tarde = True
             else:
                 logger.error(f"❌ Error al enviar a Telegram: {result}")
     
     except Exception as exc:
         logger.error(f"❌ Fallo al generar/enviar resumen de Telegram: {exc}")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 6.5 VERIFICACIÓN DE ENVÍO DE TELEGRAM (se evalúa en CADA iteración del loop)
+# ──────────────────────────────────────────────────────────────────────────────
+def _verificar_envio_telegram() -> None:
+    """
+    Evalúa si es hora de enviar el reporte de Telegram.
+    Se llama en CADA iteración del loop principal, sin importar si el bot
+    está en ventana activa o durmiendo. Usa comparación de fecha para evitar
+    envíos duplicados y el problema del reseteo a medianoche.
+    """
+    global _ultima_fecha_envio_manana, _ultima_fecha_envio_tarde
+    
+    ahora_dt = ahora_caracas()
+    hoy = ahora_dt.date()
+    hora_actual = ahora_dt.hour
+    minuto_actual = ahora_dt.minute
+    
+    # Enviar resumen matutino (8:30 AM - 8:59 AM)
+    if hora_actual == 8 and minuto_actual >= 30 and _ultima_fecha_envio_manana != hoy:
+        _ultima_fecha_envio_manana = hoy
+        enviar_resumen_diario_telegram(periodo="manana")
+    
+    # Enviar resumen vespertino (5 PM - 5:59 PM)
+    if 17 <= hora_actual < 18 and _ultima_fecha_envio_tarde != hoy:
+        _ultima_fecha_envio_tarde = hoy
+        enviar_resumen_diario_telegram(periodo="tarde")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 7. EJECUCIÓN DEL PIPELINE
@@ -685,10 +711,8 @@ def ejecutar_pipeline(intento: int = 1) -> bool:
 # 8. LOOP PRINCIPAL
 # ──────────────────────────────────────────────────────────────────────────────
 def main() -> int:
-    global _resumen_enviado_manana, _resumen_enviado_tarde
-    
     logger.info("=" * 70)
-    logger.info("mercabot_qwen | SCHEDULER LOCAL v2.0")
+    logger.info("mercabot_qwen | SCHEDULER LOCAL v2.1")
     logger.info("=" * 70)
     logger.info(f"Intervalo: {INTERVALO_SEGUNDOS // 60} minutos ({INTERVALO_SEGUNDOS}s)")
     logger.info(f"Ventana: {VENTANA_INICIO:02d}:00-{VENTANA_FIN:02d}:00 ({TZ_NAME})")
@@ -710,28 +734,17 @@ def main() -> int:
     ciclo = 0
     
     while not _shutdown.is_set():
+        # 🚀 FIX v2.1: Verificar envío de Telegram en CADA iteración del loop,
+        # sin importar si el bot está en ventana activa o durmiendo.
+        _verificar_envio_telegram()
+        
         if not en_ventana():
             espera = segundos_hasta_proximo_ciclo()
+            # Limitar el sleep a 15 minutos para poder evaluar la hora de envío
+            # incluso cuando el bot está fuera de ventana.
+            espera = min(espera, INTERVALO_SEGUNDOS)
             horas = espera // 3600
             minutos = (espera % 3600) // 60
-            
-            # 🚀 Enviar resumen según la hora (8:30 AM o 5 PM Caracas)
-            ahora_dt = ahora_caracas()
-            hora_actual = ahora_dt.hour
-            minuto_actual = ahora_dt.minute
-            
-            # Resetear banderas a la medianoche
-            if hora_actual == 0 and minuto_actual < 15:
-                _resumen_enviado_manana = False
-                _resumen_enviado_tarde = False
-            
-            # Enviar resumen matutino (8:30 AM)
-            if hora_actual == 8 and 30 <= minuto_actual < 45 and not _resumen_enviado_manana:
-                enviar_resumen_diario_telegram(periodo="manana")
-            
-            # Enviar resumen vespertino (5 PM)
-            if 17 <= hora_actual < 18 and not _resumen_enviado_tarde:
-                enviar_resumen_diario_telegram(periodo="tarde")
             
             logger.info(
                 f"⏸️  Fuera de ventana ({TZ_NAME}). Durmiendo {horas}h {minutos}m hasta {VENTANA_INICIO:02d}:00"
