@@ -1,5 +1,5 @@
 # ==============================================================================
-# 🦅 mercabot_qwen | REPORT VALIDATOR v1.0 — Analizador Estadístico de Señales
+# 🦅 mercabot_qwen | REPORT VALIDATOR v1.1.0 — Analizador Estadístico de Señales
 # ------------------------------------------------------------------------------
 # Script independiente que lee la base de datos de C4 y genera un informe
 # de métricas reales para validar el edge del sistema.
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
 import sys
 from datetime import datetime
@@ -46,6 +47,40 @@ BREAKEVEN_PCT = 0.05  # ±0.05% se considera breakeven
 # Umbrales de significancia estadística
 MIN_SENALES_PARA_ANALISIS = 30
 MIN_SENALES_PARA_RECOMENDACION = 10
+
+# ── Sección 10: CRUCE TIPO × RÉGIMEN (ADR 001, Fase A) ──────────────────────
+# n mínimo por celda para poder declarar "edge". Por debajo de este umbral la
+# celda se marca como INSUFICIENTE y NO cuenta para el veredicto H1/H2.
+MIN_N_CELL = 150
+# Bootstrap para el IC del Profit Factor (semilla fija → reproducible)
+N_BOOT = 2000
+BOOT_SEED = 20261130
+# Confianza de los intervalos
+Z_CI = 1.96
+# Umbrales pre-registrados (ver decisiones/001-filtro-regimen-long.md)
+PF_LIMITE_FAVORABLE = 1.00   # favorable: IC inferior del PF >= 1.0
+PF_LIMITE_ADVERSO = 1.00     # adverso:   IC superior del PF <  1.0
+REGIMENES = ["TREND_UP", "TREND_DOWN", "RANGE", "CHAOS", "UNKNOWN"]
+TIPOS = ["LONG", "SHORT"]
+# Regímenes "favorables" y "adversos" para la hipótesis H1 (filtrable)
+REGIMENES_FAVORABLES = ["TREND_UP", "RANGE"]
+REGIMENES_ADVERSOS = ["TREND_DOWN", "CHAOS"]
+# Endurecimiento A PRIORI del H2 (v1.1, 2026-11-30).
+# H2 afirma que "LONG pierde en TODOS los regímenes". Eso solo es afirmable si se
+# observaron al menos 2 regímenes elegibles Y al menos uno de ellos es adverso
+# (TREND_DOWN/CHAOS): con un único régimen observado no hay forma de distinguir
+# "LONG es estructuralmente malo" de "el régimen adverso —donde un filtro
+# tendría más chances de morder— es justamente donde LONG funciona".
+# Se fijó ANTES de mirar el resultado (ver decisiones/001-filtro-regimen-long.md).
+MIN_REGIMENES_PARA_H2 = 2
+
+# ── T_0 del deploy: 2026-10-19 18:00:00 UTC (Unix 1792432800) ────────────────
+# El pre-T_0 es IS (in-sample). El estándar pre-registrado de la Fase A (ADR 001)
+# exige "Muestra: Post-T_0 exclusivamente (el pre-T_0 es IS) → Aislamiento
+# muestral". La sección 10 aplica ese filtro de forma consistente en TODAS sus
+# queries (distribución, rango y celdas). Las secciones 1–9 conservan su
+# semántica original y no se filtran.
+T0_TIMESTAMP = 1792432800
 
 # Colores ANSI
 _G = "\033[92m"
@@ -92,14 +127,28 @@ def color_pct(value: float, positive_is_good: bool = True) -> str:
         return _R if value > 0 else (_G if value < 0 else _Y)
 
 
-def check_db() -> sqlite3.Connection:
-    """Verifica que la DB existe y tiene las tablas necesarias."""
-    if not DB_PATH.exists():
-        print(f"{_R}❌ Base de datos no encontrada: {DB_PATH}{_RST}")
+def check_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    """
+    Verifica que la DB existe y tiene las tablas necesarias.
+
+    Solo lectura: el validador no escribe nunca (no hay INSERT/UPDATE/DELETE en
+    el código). Se abre con mode=ro para garantizar que ni la cabecera del
+    archivo pueda ser modificada — relevante cuando la DB es una copia de
+    producción restaurada desde R2.
+    """
+    if not db_path.exists():
+        print(f"{_R}❌ Base de datos no encontrada: {db_path}{_RST}")
         print(f"   Ejecute primero: python main.py --celdas 3")
         sys.exit(1)
 
-    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+    try:
+        conn = sqlite3.connect(
+            f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True, timeout=10.0
+        )
+    except sqlite3.OperationalError as e:
+        print(f"{_R}❌ No se pudo abrir la DB en modo solo-lectura: {e}{_RST}")
+        print(f"   Si la DB tiene un WAL pendiente, ciérrela antes de analizarla.")
+        sys.exit(1)
 
     # Verificar tablas críticas
     required = ["senales_validadas", "price_snapshots"]
@@ -616,6 +665,480 @@ def imprimir_evolucion_macro(conn: sqlite3.Connection) -> Dict[str, Any]:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 10. CRUCE TIPO × RÉGIMEN (ADR 001 Fase A — SOLO LECTURA)
+# ──────────────────────────────────────────────────────────────────────────────
+# Objetivo: contrastar las hipótesis mutuamente excluyentes del ADR 001 sobre
+# el sesgo direccional LONG, SIN tocar la lógica del score ni del pipeline.
+#
+#   H1 (filtrable)  → las LONG pierden concentradas en regímenes adversos;
+#                      un gate de régimen por.asset recuperaría PF.
+#   H2 (estructural) → las LONG pierden en TODOS los regímenes; el problema
+#                      está en el score, no en el régimen.
+#   INCONCLUSIVO     → no hay potencia suficiente (celdas con n < MIN_N_CELL).
+#
+# Los umbrales están pre-registrados en decisiones/001-filtro-regimen-long.md y
+# se aplican por intervalos de confianza, para que el veredicto no dependa de
+# que una celda cruce un valor puntual por azar.
+
+def _wilson_ci(k: int, n: int, z: float = Z_CI) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Intervalo de confianza de Wilson al (1 - α) para una proporción.
+
+    Se prefiere a la aproximación normal porque con n pequeños y p cerca de 0.5
+    la aproximación normal produce intervalos demasiado estrechos.
+
+    Args:
+        k: número de aciertos.
+        n: número total de observaciones.
+        z: valor z del intervalo (1.96 → 95%).
+
+    Returns:
+        (límite_inferior, límite_superior) o (None, None) si n == 0.
+    """
+    if n <= 0:
+        return (None, None)
+    p = k / n
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2 * n)) / denom
+    half = (z / denom) * math.sqrt(p * (1 - p) / n + (z * z) / (4 * n * n))
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def _bootstrap_pf_ci(
+    pnls: List[float],
+    n_boot: int = N_BOOT,
+    seed: int = BOOT_SEED,
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    IC del Profit Factor por bootstrap percentile, con semilla fija.
+
+    El PF es un ratio de sumas de magnitudes positivas, por lo que su
+    distribución es asimétrica y la aproximación normal no es válida. El
+    bootstrap con semilla fija da un intervalo reproducible (misma DB → mismo
+    número), que es lo que exige un criterio pre-registrado.
+
+    Args:
+        pnls: lista de PnL por señal (en %).
+        n_boot: número de remuestreos.
+        seed: semilla (determinismo).
+
+    Returns:
+        (límite_inferior, límite_superior) o (None, None) si no es estimable.
+    """
+    n = len(pnls)
+    if n < 10:
+        return (None, None)
+
+    arr = np.asarray(pnls, dtype=float)
+    gl = abs(arr[arr < 0].sum())
+    if gl <= 0:
+        # sin pérdidas: PF indefinido en el límite
+        return (float("inf"), float("inf"))
+
+    rng = np.random.default_rng(seed)
+    # Remuestreo por bloques para no reservar n_boot × n floats de golpe
+    chunk = max(1, min(200, n_boot))
+    pfs: List[np.ndarray] = []
+    done = 0
+    while done < n_boot:
+        k = min(chunk, n_boot - done)
+        idx = rng.integers(0, n, size=(k, n))
+        boots = arr[idx]
+        gpv = boots.clip(min=0).sum(axis=1)
+        glv = (-boots.clip(max=0)).sum(axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            pf = np.where(glv > 0, gpv / glv, np.inf)
+        pfs.append(pf)
+        done += k
+
+    pf_all = np.concatenate(pfs)
+    finite = pf_all[np.isfinite(pf_all)]
+    if len(finite) < 20:
+        return (None, None)
+
+    lo, hi = np.percentile(finite, [2.5, 97.5])
+    return (float(lo), float(hi))
+
+
+def _pnls_celda(
+    conn: sqlite3.Connection,
+    ventana: int,
+    filtro_where: str,
+    filtro_params: tuple = (),
+) -> List[Tuple[float, str]]:
+    """
+    PnL + resultado de las señales resueltas que cumplen un filtro.
+
+    Solo lectura. Devuelve [(pnl_pct, resultado)] en orden de emisión para que
+    cualquier métrica de riesgo (drawdown) sea reproducible.
+    """
+    col_pnl = f"pnl_pct_{ventana}h"
+    col_resuelto = f"resuelto_{ventana}h"
+    col_resultado = f"resultado_{ventana}h"
+    rows = conn.execute(
+        f"""
+        SELECT {col_pnl}, {col_resultado}
+        FROM senales_validadas
+        WHERE {col_resuelto} = 1
+          AND {filtro_where}
+          AND {col_pnl} IS NOT NULL
+        ORDER BY timestamp_emision
+        """,
+        filtro_params,
+    ).fetchall()
+    return [(float(r[0]), r[1]) for r in rows]
+
+
+def _metricas_celda(
+    conn: sqlite3.Connection,
+    tipo: str,
+    regime: str,
+    ventana: int = 24,
+) -> Dict[str, Any]:
+    """
+    Métricas de una celda (tipo × régimen) con intervalos de confianza.
+
+    Las métricas base (n, wins, losses, breakevens, PF, avg PnL) usan las
+    MISMAS fórmulas que `calcular_metricas_ventana()` para que los números de
+    esta sección sean comparables con las secciones 2-7 del reporte.
+    """
+    where = "tipo_senal = ? AND regime_state = ? AND timestamp_emision >= ?"
+    params = (tipo, regime, T0_TIMESTAMP)
+
+    base = calcular_metricas_ventana(conn, ventana, where, params)
+    filas = _pnls_celda(conn, ventana, where, params)
+
+    n = len(filas)
+    pnls = [p for p, _ in filas]
+    wins = sum(1 for _, res in filas if res == "WIN")
+    losses = sum(1 for _, res in filas if res == "LOSS")
+    breakevens = n - wins - losses
+
+    # HR direccional (excluye breakevens) + IC de Wilson
+    dir_acc = wins + losses
+    hr_dir = (wins / dir_acc * 100) if dir_acc > 0 else 0.0
+    hr_lo, hr_hi = _wilson_ci(wins, dir_acc)
+
+    # IC del PF por bootstrap
+    pf_lo, pf_hi = _bootstrap_pf_ci(pnls)
+
+    pf = base["profit_factor"]
+    pf_txt = "∞" if pf == float("inf") else f"{pf:.2f}"
+
+    # Drawdown ordenado por tiempo (NO el de las secciones 2-7, que suma PnL
+    # en orden de fila de SQLite; aquí la serie está ordenada por emisión)
+    dd = 0.0
+    if pnls:
+        cum, peak, max_dd = 0.0, 0.0, 0.0
+        for p in pnls:
+            cum += p
+            peak = max(peak, cum)
+            max_dd = max(max_dd, peak - cum)
+        dd = max_dd
+
+    suficiente = n >= MIN_N_CELL
+    if not suficiente:
+        veredicto = "INSUFICIENTE"
+    elif pf_lo is not None and pf_hi is not None and pf_lo >= PF_LIMITE_FAVORABLE:
+        veredicto = "EDGE"
+    elif pf_hi is not None and pf_hi < PF_LIMITE_ADVERSO:
+        veredicto = "SIN EDGE"
+    else:
+        veredicto = "NEUTRO"
+
+    return {
+        "tipo": tipo,
+        "regime": regime,
+        "n": n,
+        "wins": wins,
+        "losses": losses,
+        "breakevens": breakevens,
+        "hr_incl": base["hit_rate"],
+        "hr_dir": round(hr_dir, 2),
+        "hr_ci_low": round(hr_lo * 100, 2) if hr_lo is not None else None,
+        "hr_ci_high": round(hr_hi * 100, 2) if hr_hi is not None else None,
+        "pf": pf,
+        "pf_txt": pf_txt,
+        "pf_ci_low": round(pf_lo, 3) if pf_lo is not None and np.isfinite(pf_lo) else (
+            None if pf_lo is None else float("inf")
+        ),
+        "pf_ci_high": round(pf_hi, 3) if pf_hi is not None and np.isfinite(pf_hi) else (
+            None if pf_hi is None else float("inf")
+        ),
+        "avg_pnl": round(base["avg_pnl"], 4),
+        "drawdown_pp": round(dd, 2),
+        "n_suficiente": suficiente,
+        "veredicto": veredicto,
+    }
+
+
+def _veredicto_cruce(celdas: List[Dict[str, Any]]) -> Tuple[str, str, Dict[str, Any]]:
+    """
+    Aplica las reglas pre-registradas del ADR 001 y devuelve
+    (veredicto, razón, cobertura).
+
+    Reglas (endurecidas a priori en v1.1, 2026-11-30 — fijadas ANTES de mirar el
+    resultado de producción; aplicadas por IC y no por valor puntual):
+
+      H1 (filtrable)  ∃ régimen FAVORABLE elegible (n ≥ MIN_N_CELL) cuyo IC
+                      inferior del PF ≥ 1.0  Y  ∃ régimen ADVERSO elegible
+                      (n ≥ MIN_N_CELL) cuyo IC superior del PF < 1.0.
+      H2 (estructural) TODAS las celdas LONG elegibles tienen IC superior del
+                      PF < 1.0  Y  se observaron ≥ MIN_REGIMENES_PARA_H2 regímenes
+                      elegibles  Y  al menos uno de ellos es adverso.
+      INCONCLUSIVO     cualquier otro caso, incluidos los de potencia u
+                      observación insuficiente.
+
+    La cobertura indica qué fracción de las señales LONG resueltas cae en
+    regímenes elegibles: con un solo régimen elegible, "pierde en todos los
+    regímenes" es una afirmación sin respaldo.
+    """
+    long_elig = [c for c in celdas if c["tipo"] == "LONG" and c["n_suficiente"]]
+    n_long_total = sum(c["n"] for c in celdas if c["tipo"] == "LONG")
+    n_long_elegible = sum(c["n"] for c in long_elig)
+
+    reg_elig = sorted({c["regime"] for c in long_elig})
+    reg_observados = sorted({c["regime"] for c in celdas if c["n"] > 0})
+
+    cobertura: Dict[str, Any] = {
+        "n_long_total": n_long_total,
+        "n_long_elegible": n_long_elegible,
+        "pct_cobertura": round(n_long_elegible / n_long_total * 100, 2) if n_long_total else 0.0,
+        "regimenes_observados": reg_observados,
+        "regimenes_elegibles": reg_elig,
+        "n_regimenes_elegibles": len(reg_elig),
+        "min_regimenes_para_h2": MIN_REGIMENES_PARA_H2,
+    }
+
+    if not long_elig:
+        n_max = max((c["n"] for c in celdas if c["tipo"] == "LONG"), default=0)
+        return (
+            "INCONCLUSIVO",
+            f"Potencia insuficiente: ninguna celda LONG alcanza n >= {MIN_N_CELL} "
+            f"(máximo observado: {n_max}).",
+            cobertura,
+        )
+
+    fav = [c for c in long_elig if c["regime"] in REGIMENES_FAVORABLES]
+    adv = [c for c in long_elig if c["regime"] in REGIMENES_ADVERSOS]
+
+    fav_ok = [c for c in fav if c["pf_ci_low"] is not None and c["pf_ci_low"] >= PF_LIMITE_FAVORABLE]
+    adv_ok = [c for c in adv if c["pf_ci_high"] is not None and c["pf_ci_high"] < PF_LIMITE_ADVERSO]
+
+    # --- H2: perder en todos los regímenes elegibles ---
+    # Endurecimiento a priori: exige ≥ MIN_REGIMENES_PARA_H2 regímenes elegibles
+    # Y ≥ 1 régimen adverso elegible. Sin ambas condiciones, H1 y H2 no son
+    # distinguibles con esta evidencia.
+    todos_bajo = all(
+        c["pf_ci_high"] is not None and c["pf_ci_high"] < PF_LIMITE_ADVERSO
+        for c in long_elig
+    )
+    if todos_bajo and len(reg_elig) >= MIN_REGIMENES_PARA_H2 and adv_ok:
+        detalle = ", ".join(f"{c['regime']} PF={c['pf_txt']}" for c in long_elig)
+        return (
+            "H2_ESTRUCTURAL",
+            f"LONG significativamente por debajo de PF 1.0 en todos los regímenes elegibles "
+            f"({detalle}), con {len(reg_elig)} regímenes elegibles y al menos uno adverso.",
+            cobertura,
+        )
+
+    # --- H1: favorable > 1 con IC, adverso < 1 con IC ---
+    if fav_ok and adv_ok:
+        f = max(fav_ok, key=lambda c: c["pf"])
+        a = min(adv_ok, key=lambda c: c["pf"])
+        return (
+            "H1_FILTRABLE",
+            f"LONG con edge en {f['regime']} (PF={f['pf_txt']}, IC [{f['pf_ci_low']}, {f['pf_ci_high']}]) "
+            f"y déficit en {a['regime']} (PF={a['pf_txt']}, IC [{a['pf_ci_low']}, {a['pf_ci_high']}]).",
+            cobertura,
+        )
+
+    # --- INCONCLUSIVO, con la causa concreta ---
+    if len(reg_elig) < MIN_REGIMENES_PARA_H2:
+        razon = (
+            f"Observación insuficiente: solo {len(reg_elig)} régimen(es) elegible(s) "
+            f"(n >= {MIN_N_CELL}) y el H2 exige >= {MIN_REGIMENES_PARA_H2} "
+            f"(afirmar que LONG pierde en TODOS los regímenes exige haber observado más de uno). "
+            f"Regímenes observados: {', '.join(reg_observados) or '—'}. "
+            f"No se implementa filtro ni se rediseña el score con esta evidencia."
+        )
+    elif not adv_ok:
+        razon = (
+            "Ningún régimen adverso elegible (TREND_DOWN/CHAOS) alcanza n >= "
+            f"{MIN_N_CELL}, de modo que H1 (filtrable) y H2 (estructural) no son "
+            "distinguibles con esta evidencia. No se implementa filtro ni se rediseña "
+            "el score con esta evidencia."
+        )
+    else:
+        razon = (
+            "Ninguna combinación favorable/adversa alcanza significación con los umbrales pre-registrados. "
+            "No se implementa filtro ni se rediseña el score con esta evidencia."
+        )
+    return ("INCONCLUSIVO", razon, cobertura)
+
+
+def imprimir_cruce_tipo_regimen(
+    conn: sqlite3.Connection,
+    ventana: int = 24,
+) -> Dict[str, Any]:
+    """
+    Sección 10: cruce tipo de señal × régimen, con n, IC y veredicto.
+
+    Solo lectura. No escribe nada en la DB.
+    """
+    section("10. CRUCE TIPO × RÉGIMEN (diagnóstico LONG — ADR 001 Fase A)")
+
+    # ── 10.1 Distribución de regímenes de la muestra ──
+    subsection("10.1 DISTRIBUCIÓN DE REGÍMENES DE LA MUESTRA")
+
+    # Filtro post-T_0 (ADR 001, "Muestra: Post-T_0 exclusivamente"): el pre-T_0 es
+    # IS y no entra en la Fase A. Se informa cuántas señales quedan fuera.
+    n_pre_t0 = conn.execute(
+        f"""
+        SELECT COUNT(*) FROM senales_validadas
+        WHERE resuelto_{ventana}h = 1 AND timestamp_emision < {T0_TIMESTAMP}
+        """
+    ).fetchone()[0]
+    print(
+        f"  🔍 Filtro post-T_0 activo: timestamp_emision >= {T0_TIMESTAMP} "
+        f"(2026-10-19 18:00 UTC) — {n_pre_t0:,} señales pre-T_0 (IS) excluidas."
+    )
+
+    # Chequeo de integridad de etiquetas: si la DB guardara 'LONG ' con espacio
+    # final, el WHERE 'LONG' = 'LONG ' no coincide y TODAS las celdas darían n=0
+    # sin avisar. Este chequeo convierte ese fallo silencioso en uno visible.
+    vals_tipo = sorted(
+        r[0] for r in conn.execute(
+            "SELECT DISTINCT tipo_senal FROM senales_validadas WHERE tipo_senal IS NOT NULL"
+        ).fetchall()
+    )
+    vals_reg = sorted(
+        r[0] for r in conn.execute(
+            "SELECT DISTINCT regime_state FROM senales_validadas WHERE regime_state IS NOT NULL"
+        ).fetchall()
+    )
+    sospechoso = [v for v in vals_tipo + vals_reg if isinstance(v, str) and v != v.strip()]
+    if sospechoso:
+        print(f"  {_R}⚠️  Etiquetas con espacios alrededor: {sospechoso}{_RST}")
+        print(f"     {_R}Las celdas pueden dar n=0 por desalineación de etiquetas.{_RST}")
+    print(f"  Etiquetas presentes en la DB → tipos: {', '.join(vals_tipo) or '—'}")
+    print(f"                              regímenes: {', '.join(vals_reg) or '—'}")
+
+    dist_rows = conn.execute(
+        f"""
+        SELECT regime_state,
+               COUNT(*) AS n,
+               SUM(CASE WHEN tipo_senal = 'LONG' THEN 1 ELSE 0 END) AS n_long,
+               SUM(CASE WHEN tipo_senal = 'SHORT' THEN 1 ELSE 0 END) AS n_short
+        FROM senales_validadas
+        WHERE resuelto_{ventana}h = 1 AND regime_state IS NOT NULL
+          AND timestamp_emision >= {T0_TIMESTAMP}
+        GROUP BY regime_state
+        ORDER BY n DESC
+        """
+    ).fetchall()
+
+    dist = []
+    total_muestra = sum(r[1] for r in dist_rows)
+    if not dist_rows:
+        print(f"  {_Y}Sin señales resueltas a {ventana}h (post-T_0).{_RST}")
+        return {"ventana": ventana, "min_n_celda": MIN_N_CELL, "celdas": [], "veredicto": "INCONCLUSIVO",
+                "razon": "Sin datos resueltos post-T_0.", "distribucion_regimenes": [], "cobertura": {},
+                "n_pre_t0_excluidas": n_pre_t0, "rango_fechas": "—"}
+
+    print(f"\n  {'RÉGIMEN':<14}{'n':>8}{'% MUESTRA':>12}{'LONG':>8}{'SHORT':>8}  {'NOTA':>12}")
+    print("  " + "─" * 62)
+    for regime, n, n_long, n_short in dist_rows:
+        pct = (n / total_muestra * 100) if total_muestra else 0.0
+        # El peso de la muestra NO determina si una celda es fina: eso lo decide
+        # el n por celda (tipo × régimen) en la tabla 10.2.
+        nota = "mayoritario" if pct > 50 else ""
+        dist.append({
+            "regime": regime,
+            "n": n,
+            "pct": round(pct, 2),
+            "n_long": n_long or 0,
+            "n_short": n_short or 0,
+        })
+        print(f"  {regime:<14}{n:>8}{pct:>11.1f}%{n_long or 0:>8}{n_short or 0:>8}  {nota:>12}")
+
+    # ── 10.2 Rango temporal ──
+    rango = conn.execute(
+        f"""
+        SELECT MIN(fecha_hora_emision), MAX(fecha_hora_emision), COUNT(*)
+        FROM senales_validadas
+        WHERE resuelto_{ventana}h = 1
+          AND timestamp_emision >= {T0_TIMESTAMP}
+        """
+    ).fetchone()
+    rango_txt = f"{rango[0] or '—'} → {rango[1] or '—'} ({rango[2]:,} señales resueltas post-T_0)"
+
+    # ── 10.3 Tabla de celdas ──
+    subsection(f"10.2 CRUCE (ventana {ventana}h) — n, HR y PF con IC 95%")
+    print(f"\n  n mínimo por celda para declarar edge: {MIN_N_CELL}   |   bootstrap PF: {N_BOOT} resampling, semilla {BOOT_SEED}")
+    print(f"\n  {'TIPO':<6}{'RÉGIMEN':<14}{'n':>7}{'HR_dir':>9}{'IC HR':>16}{'PF':>8}{'IC PF':>16}{'PnL avg':>10}  {'VEREDICTO':<12}")
+    print("  " + "─" * 104)
+
+    celdas: List[Dict[str, Any]] = []
+    for tipo in TIPOS:
+        for regime in REGIMENES:
+            c = _metricas_celda(conn, tipo, regime, ventana)
+            celdas.append(c)
+            hr_ic = (
+                f"[{c['hr_ci_low']:.1f},{c['hr_ci_high']:.1f}]"
+                if c["hr_ci_low"] is not None else "—"
+            )
+            pf_ic = (
+                f"[{c['pf_ci_low']:.2f},{c['pf_ci_high']:.2f}]"
+                if c["pf_ci_low"] is not None else "—"
+            )
+            print(
+                f"  {tipo:<6}{c['regime']:<14}{c['n']:>7}{c['hr_dir']:>8.1f}%{hr_ic:>16}"
+                f"{c['pf_txt']:>8}{pf_ic:>16}{c['avg_pnl']:>9.3f}%  {c['veredicto']:<12}"
+            )
+
+    # ── 10.4 Veredicto pre-registrado ──
+    subsection("10.3 VEREDICTO PRE-REGISTRADO")
+    veredicto, razon, cobertura = _veredicto_cruce(celdas)
+    color = _G if veredicto == "H1_FILTRABLE" else (_R if veredicto == "H2_ESTRUCTURAL" else _Y)
+    print(f"\n  {color}{veredicto}{_RST}")
+    print(f"  {razon}")
+
+    # Cobertura: qué fracción de las LONG resueltas cae en regímenes elegibles.
+    # Con un solo régimen elegible, "pierde en todos los regímenes" no tiene base.
+    reg_obs = cobertura["regimenes_observados"]
+    reg_elig = cobertura["regimenes_elegibles"]
+    print(
+        f"\n  Cobertura LONG: {cobertura['n_long_elegible']:,} / {cobertura['n_long_total']:,} "
+        f"señales ({cobertura['pct_cobertura']:.1f}%) en regímenes elegibles (n >= {MIN_N_CELL})."
+    )
+    print(
+        f"  Regímenes observados: {', '.join(reg_obs) if reg_obs else '—'}  |  "
+        f"Elegibles: {', '.join(reg_elig) if reg_elig else '—'} "
+        f"({cobertura['n_regimenes_elegibles']} de {MIN_REGIMENES_PARA_H2} mínimos para H2)."
+    )
+
+    finas = [c for c in celdas if c["tipo"] == "LONG" and 0 < c["n"] < MIN_N_CELL]
+    sufi = "1 celda" if len(finas) == 1 else f"{len(finas)} celdas"
+    print(f"\n  {sufi} LONG quedan por debajo de n={MIN_N_CELL} y no cuentan para el veredicto.")
+    print(f"  {rango_txt}")
+
+    return {
+        "ventana": ventana,
+        "min_n_celda": MIN_N_CELL,
+        "n_boot": N_BOOT,
+        "boot_seed": BOOT_SEED,
+        "distribucion_regimenes": dist,
+        "celdas": celdas,
+        "veredicto": veredicto,
+        "razon": razon,
+        "cobertura": cobertura,
+        "n_pre_t0_excluidas": n_pre_t0,
+        "rango_fechas": rango_txt,
+    }
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # EXPORT A HTML
 # ──────────────────────────────────────────────────────────────────────────────
 def exportar_html(
@@ -626,6 +1149,7 @@ def exportar_html(
     por_activo: Dict[str, Dict[str, Any]],
     por_tipo: Dict[str, Dict[str, Any]],
     recomendaciones: List[str],
+    cruce: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Exporta el informe a HTML."""
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -656,6 +1180,86 @@ def exportar_html(
     # cuando la key existe con valor [] (Python no aplica el default ahí).
     _eq_last = _last_or_zero(m_24h.get("equity_curve"))
     _eq_class = "positive" if _eq_last >= 0 else "negative"
+
+    # Panel del cruce tipo × régimen (sección 10)
+    cruce_html = ""
+    if cruce and cruce.get("celdas"):
+        _v_cls = {
+            "H1_FILTRABLE": "good",
+            "H2_ESTRUCTURAL": "bad",
+        }.get(cruce.get("veredicto", ""), "warn")
+
+        _dist_rows = "".join(
+            f"<tr><td><strong>{d['regime']}</strong></td><td>{d['n']}</td>"
+            f"<td>{d['pct']:.1f}%</td><td>{d['n_long']}</td><td>{d['n_short']}</td></tr>"
+            for d in cruce.get("distribucion_regimenes", [])
+        )
+
+        def _celda_row(c: Dict[str, Any]) -> str:
+            hr_ic = (
+                f"[{c['hr_ci_low']:.1f}, {c['hr_ci_high']:.1f}]"
+                if c.get("hr_ci_low") is not None else "—"
+            )
+            pf_ci = (
+                f"[{c['pf_ci_low']:.2f}, {c['pf_ci_high']:.2f}]"
+                if c.get("pf_ci_low") is not None else "—"
+            )
+            _cls = (
+                "positive" if c.get("veredicto") == "EDGE"
+                else ("negative" if c.get("veredicto") == "SIN EDGE" else "")
+            )
+            return (
+                f"<tr><td><strong>{c['tipo']}</strong></td><td>{c['regime']}</td>"
+                f"<td>{c['n']}</td><td>{c['hr_dir']:.1f}%</td><td>{hr_ic}</td>"
+                f"<td class=\"{_cls}\">{c['pf_txt']}</td><td>{pf_ci}</td>"
+                f"<td>{c['avg_pnl']:+.3f}%</td><td>{c['veredicto']}</td></tr>"
+            )
+
+        _celdas_rows = "".join(_celda_row(c) for c in cruce.get("celdas", []))
+
+        _cob = cruce.get("cobertura", {}) or {}
+        _reg_obs = ", ".join(_cob.get("regimenes_observados", [])) or "—"
+        _reg_elig = ", ".join(_cob.get("regimenes_elegibles", [])) or "—"
+        _cob_html = (
+            f"<p style=\"margin-top:0.6em;opacity:0.75;\">"
+            f"Cobertura LONG: {_cob.get('n_long_elegible', 0):,} / {_cob.get('n_long_total', 0):,} "
+            f"señales ({_cob.get('pct_cobertura', 0.0):.1f}%) en regímenes elegibles "
+            f"(n ≥ {_cob.get('min_n_celda', MIN_N_CELL)}). "
+            f"Regímenes observados: {_reg_obs} · Elegibles: {_reg_elig} "
+            f"({_cob.get('n_regimenes_elegibles', 0)} de {_cob.get('min_regimenes_para_h2', MIN_REGIMENES_PARA_H2)} "
+            f"mínimos para H2).</p>"
+            f"<p style=\"margin-top:0.4em;opacity:0.75;\">"
+            f"Muestra post-T_0 exclusivamente (timestamp_emision ≥ {T0_TIMESTAMP} · 2026-10-19 18:00 UTC): "
+            f"{cruce.get('n_pre_t0_excluidas', 0):,} señales pre-T_0 (IS) excluidas.</p>"
+        )
+
+        cruce_html = f"""
+    <div class="panel">
+        <h2>🧭 Cruce Tipo × Régimen ({cruce.get('ventana', 24)}h)</h2>
+        <div class="recommendation {_v_cls}">
+            <strong>{cruce.get('veredicto', '—')}</strong> — {cruce.get('razon', '')}
+        </div>
+        <p style="margin-top:0.8em;opacity:0.75;">
+            Rango: {cruce.get('rango_fechas', '—')} · n mínimo por celda: {cruce.get('min_n_celda', MIN_N_CELL)} ·
+            IC del PF por bootstrap ({cruce.get('n_boot', N_BOOT)} resampling, semilla {cruce.get('boot_seed', BOOT_SEED)}).
+            Celdas con n &lt; {cruce.get('min_n_celda', MIN_N_CELL)} no cuentan para el veredicto.
+        </p>
+        {_cob_html}
+
+        <h2>Distribución de regímenes</h2>
+        <table>
+            <thead><tr><th>Régimen</th><th>n</th><th>% muestra</th><th>LONG</th><th>SHORT</th></tr></thead>
+            <tbody>{_dist_rows}</tbody>
+        </table>
+
+        <h2>Tabla de celdas</h2>
+        <table>
+            <thead><tr><th>Tipo</th><th>Régimen</th><th>n</th><th>HR dir.</th><th>IC HR 95%</th>
+            <th>PF</th><th>IC PF 95%</th><th>PnL avg</th><th>Veredicto celda</th></tr></thead>
+            <tbody>{_celdas_rows}</tbody>
+        </table>
+    </div>
+        """
 
     # Tablas de desglose
     def _make_table(data: Dict, cols: List[str]) -> str:
@@ -847,13 +1451,15 @@ def exportar_html(
         {_make_table(por_tipo, ['Tipo', 'Total', 'Hit Rate', 'Profit Factor', 'Avg PnL', 'PnL Acum'])}
     </div>
 
+    {cruce_html}
+
     <div class="panel">
         <h2>🎯 Recomendaciones</h2>
         {''.join(f'<div class="recommendation">{r}</div>' for r in recomendaciones)}
     </div>
 
     <div class="footer">
-        Reporte generado por report_validator.py v1.0.1 · mercabot_qwen
+        Reporte generado por report_validator.py v1.1.0 · mercabot_qwen
     </div>
 </body>
 </html>
@@ -873,6 +1479,7 @@ def exportar_json(
     por_activo: Dict[str, Dict[str, Any]],
     por_tipo: Dict[str, Dict[str, Any]],
     recomendaciones: List[str],
+    cruce: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Exporta el informe a JSON."""
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -902,6 +1509,7 @@ def exportar_json(
         "por_activo": _clean(por_activo),
         "por_tipo": _clean(por_tipo),
         "recomendaciones": recomendaciones,
+        "cruce_tipo_regimen": _clean(cruce) if cruce else {},
     }
 
     with open(JSON_PATH, "w", encoding="utf-8") as f:
@@ -917,15 +1525,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Analizador estadístico de señales C4")
     parser.add_argument("--html", action="store_true", help="Exportar informe a HTML")
     parser.add_argument("--json", action="store_true", help="Exportar informe a JSON")
+    parser.add_argument(
+        "--db",
+        default=str(DB_PATH),
+        help=f"Ruta de la DB a analizar (default: {DB_PATH}). "
+             "Ej: --db data/vault_v2_cloud.db para analizar la copia de producción.",
+    )
     args = parser.parse_args()
 
+    db_path = Path(args.db)
+
     print(f"\n{_C}{'═' * 78}{_RST}")
-    print(f"{_C}  🦅 mercabot_qwen | REPORT VALIDATOR v1.0.1{_RST}")
+    print(f"{_C}  🦅 mercabot_qwen | REPORT VALIDATOR v1.1.0{_RST}")
     print(f"{_C}{'═' * 78}{_RST}")
     print(f"  📅 Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"  🗄️  Base de datos: {DB_PATH.resolve()}")
+    print(f"  🗄️  Base de datos: {db_path.resolve()}")
+    print(f"  🔒 Modo: solo lectura (la DB nunca se modifica)")
 
-    conn = check_db()
+    conn = check_db(db_path)
 
     try:
         # Ejecutar análisis
@@ -942,16 +1559,19 @@ def main() -> None:
         if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='gem_macro_snapshot'").fetchone():
             imprimir_evolucion_macro(conn)
 
+        # Seccion 10: cruce tipo x regimen (ADR 001 Fase A) — solo lectura
+        cruce = imprimir_cruce_tipo_regimen(conn)
+
         # Exportar si se solicita
         if args.html:
             path = exportar_html(
-                resumen, por_ventana, por_regimen, por_calidad, por_activo, por_tipo, recomendaciones
+                resumen, por_ventana, por_regimen, por_calidad, por_activo, por_tipo, recomendaciones, cruce
             )
             print(f"\n{_G}✅ Informe HTML exportado: {path.resolve()}{_RST}")
 
         if args.json:
             path = exportar_json(
-                resumen, por_ventana, por_regimen, por_calidad, por_activo, por_tipo, recomendaciones
+                resumen, por_ventana, por_regimen, por_calidad, por_activo, por_tipo, recomendaciones, cruce
             )
             print(f"\n{_G}✅ Informe JSON exportado: {path.resolve()}{_RST}")
 
