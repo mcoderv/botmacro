@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -60,6 +61,7 @@ from collections import defaultdict
 # ─────────────────────────────────────────────────────────────────────────────
 # CONSTANTES
 # ─────────────────────────────────────────────────────────────────────────────
+SCRIPT_VERSION = "2.1.0"   # 2.1.0: + trazabilidad (version + sha1) en la salida
 T0 = 1792432800            # 2026-10-19 18:00 UTC — inicio del freeze OOS
 HORIZON = 24 * 3600        # horizonte de resolución, igual que C4
 Z_975 = 1.959964          # normal 97.5%
@@ -87,6 +89,20 @@ COST_ESCENARIOS = {
 
 # Modo de lectura efectivo por DB (sqlite3.Connection no admite atributos).
 MODOS_LECTURA: dict = {}
+
+
+def _self_hash() -> str:
+    """Huella del propio script en formato blob de git (igual que git hash-object).
+
+    Asi la salida JSON dice de donde salio cada cifra y el auditor puede
+    verificarla con: git hash-object analisis_gap_direccional.py
+    """
+    try:
+        with open(os.path.abspath(__file__), "rb") as fh:
+            data = fh.read()
+        return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    except OSError:
+        return "n/d"
 
 # Funding: Hyperliquid liquida el funding por hora, de modo que una posicion
 # abierta 24h atraviesa 24 intervalos. Es un SUPUESTO a validar; el script
@@ -816,6 +832,7 @@ def imprimir(res, inf, verd, args):
     A("=" * 78)
     A("P0 — GAP DIRECCIONAL POR CICLO  (¿alpha o beta?)")
     A("=" * 78)
+    A(f"  script: analisis_gap_direccional.py v{SCRIPT_VERSION}  sha1(git)={_self_hash()}")
     A("")
     A("[MUESTRA]")
     A(f"  senales post-T_0 resueltas 24h      : {res['n_senales_post_t0']}")
@@ -1063,6 +1080,17 @@ def main(argv=None):
         out = {k: v for k, v in res.items() if k != "rows_cycle"}
         out["inferencia"] = inf
         out["veredicto"] = verd
+        # Trazabilidad: que script y que version produjo estas cifras.
+        out["_trazabilidad"] = {
+            "script": "analisis_gap_direccional.py",
+            "version": SCRIPT_VERSION,
+            "sha1": _self_hash(),
+            "db": args.db,
+            "drift_max": args.drift_max,
+            "lags": list(lags),
+            "seed": args.seed,
+            "reps": args.reps,
+        }
         print(json.dumps(out, indent=2, default=str))
     else:
         print(imprimir(res, inf, verd, args))
