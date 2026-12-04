@@ -670,7 +670,24 @@
     "random_gap_p05": -0.13165224241388163,
     "random_gap_p50": -0.003051058199906317,
     "random_gap_p95": 0.10713819014388146,
-    "n_semillas_random": 200
+    "n_semillas_random": 200,
+    "perm_total_p05": 442.0769485662804,
+    "perm_total_p50": 595.5489413107032,
+    "perm_total_p95": 764.202537926036,
+    "perm_mean": 600.2036048557784,
+    "perm_sd": 103.62766584445905,
+    "perm_p": 0.18407960199004975,
+    "perm_z": 0.7770471810497547,
+    "perm_gap_p05": -0.13787197527575845,
+    "perm_gap_p50": -9.173718419545245e-05,
+    "perm_gap_p95": 0.13315270243851074,
+    "n_semillas_perm": 200
+  },
+  "conversion": {
+    "factor_senal": 0.23718015395737896,
+    "umbral_gap_ciclo": 0.2108102181643113,
+    "alpha_total_ponderado": 85.2486169542922,
+    "alpha_por_senal": 0.015708239718867183
   },
   "timing_ts": {
     "spearman_stance_mkt": -0.040693706842470194,
@@ -946,8 +963,23 @@
       }
     },
     "mde_80": 0.5267486033495881,
-    "mde_80_es_util": false,
     "n_ciclos": 613,
+    "factor_senal": 0.23718015395737896,
+    "mde_80_por_senal": 0.12493431483928964,
+    "umbral_gap_ciclo": 0.2108102181643113,
+    "mde_80_es_util": false,
+    "potencia": {
+      "n_ciclos_actual": 613,
+      "n_ciclos_requeridos": 3827.224557573745,
+      "factor_muestra": 6.243433209745098,
+      "cadencia_ciclos_dia": 15.016075529471804,
+      "dias_adicionales": 214.05223696865667,
+      "fecha_estimada": "2027-07-06",
+      "n_ciclos_para_descartar": 1873.1498703294437,
+      "dias_adicionales_ci": 83.92005406846604,
+      "fecha_estimada_ci": "2027-02-25",
+      "umbral_gap_ciclo": 0.2108102181643113
+    },
     "sens_drift": {
       "30.0": {
         "mean": 0.0625828896174641,
@@ -973,8 +1005,23 @@
       {
         "gate": "POTENCIA",
         "estado": "INCONCLUSIVO_POR_MUESTRA",
-        "detalle": "MDE al 80% = 0.5267% >= break-even 0.05%. La medicion no puede resolver la pregunta ni a favor ni en contra."
+        "detalle": "gap = 0.0648%/ciclo (0.0154%/senal), p = 0.7305 (no significativo). El MDE al 80% es 0.5267%/ciclo = 0.1249%/senal, por encima del break-even de 0.05%/senal: la muestra no alcanza para resolver la pregunta ni a favor ni en contra. Se necesitan 3827 ciclos con gap (6.2x la muestra actual) a la cadencia medida de 15.02 ciclos/dia: ~214 dias mas (fecha estimada 2027-07-06)."
       }
     ]
+  },
+  "_trazabilidad": {
+    "script": "analisis_gap_direccional.py",
+    "version": "2.1.0",
+    "sha1": "ea2d136e691e27041c5e5ecf914e1f80f3827627",
+    "db": "data\\vault_v2_cloud.db",
+    "drift_max": null,
+    "lags": [
+      13,
+      26,
+      52,
+      95
+    ],
+    "seed": 20261130,
+    "reps": 5000
   }
 }
